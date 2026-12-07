@@ -686,7 +686,9 @@ async fn an_admitted_virtual_key_is_looked_up_once() {
 #[case::cold_key(false)]
 #[case::cached_key_with_unresolved_owner(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unresolved_caller_stops_before_either_upstream(#[case] cached_with_owner: bool) {
+async fn an_unresolved_caller_uses_the_companion_for_outage_handling(
+    #[case] cached_with_owner: bool,
+) {
     let (python, mut forwarded) = python().await;
     let provider = provider().await;
     let token = ["sk", "unresolved"].join("-");
@@ -708,10 +710,15 @@ async fn an_unresolved_caller_stops_before_either_upstream(#[case] cached_with_o
     .await;
     let credential = format!("Bearer {token}");
     let response = post_as(gateway, "/v1/messages", &credential).await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(response.headers()[SERVED_BY_HEADER], "rust");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[SERVED_BY_HEADER],
+        "python; reason=credential"
+    );
+    let request = forwarded.try_recv().unwrap();
+    assert_eq!(request.headers[header::AUTHORIZATION], credential);
+    assert_eq!(request.body.as_ref(), CLAUDE.as_bytes());
     assert!(provider.received_requests().await.unwrap().is_empty());
-    assert!(forwarded.try_recv().is_err());
 }
 
 #[rstest]
@@ -739,7 +746,12 @@ async fn only_a_verified_cached_key_reaches_the_provider_during_an_outage() {
         r#"{"model":"claude","max_tokens":8,"metadata":{"user_id":"uncached"},"messages":[{"role":"user","content":"hi"}]}"#).await;
     assert_eq!(allowed.status(), StatusCode::OK);
     assert_eq!(allowed.headers()[SERVED_BY_HEADER], "rust");
-    assert_eq!(unresolved.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(provider.received_requests().await.unwrap().len(), 1);
+    assert_eq!(unresolved.status(), StatusCode::OK);
+    assert_eq!(
+        unresolved.headers()[SERVED_BY_HEADER],
+        "python; reason=body"
+    );
+    assert_eq!(forwarded.try_recv().unwrap().path, "/v1/messages");
     assert!(forwarded.try_recv().is_err());
+    assert_eq!(provider.received_requests().await.unwrap().len(), 1);
 }

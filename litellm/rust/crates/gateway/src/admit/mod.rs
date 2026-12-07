@@ -337,11 +337,8 @@ impl Admit {
         };
         let end_user = match Box::pin(host::auth::find_end_user(store, end_user_id)).await {
             Ok(row) => row,
-            Err(error)
-                if self.verified_reads()
-                    && error != litellm_gateway_auth_core::Error::NeedsPython =>
-            {
-                return Err(EndUserError::Reject(error.into()));
+            Err(litellm_gateway_auth_core::Error::DatabaseFault) if self.verified_reads() => {
+                return Err(EndUserError::Reject(AuthError::DatabaseFault));
             }
             Err(_) => {
                 return Err(EndUserError::Forward(Reason::new(
@@ -396,19 +393,13 @@ impl Admit {
     ) -> Result<Request, (Box<Request>, Reason)> {
         let (mut parts, body) = request.into_parts();
         let verified = self.verified_reads() && checks::is_messages(&parts);
-        if verified {
-            let failure = match self.stored {
-                StoredConfig::Unavailable => {
-                    Some(litellm_gateway_auth_core::Error::DatabaseUnavailable)
-                }
-                StoredConfig::Unread | StoredConfig::UiSettingsUnread => {
-                    Some(litellm_gateway_auth_core::Error::DatabaseFault)
-                }
-                StoredConfig::Unused | StoredConfig::Loaded(_) => None,
-            };
-            if let Some(failure) = failure {
-                return Ok(rejected(parts, body, failure.into()));
-            }
+        if verified
+            && matches!(
+                self.stored,
+                StoredConfig::Unread | StoredConfig::UiSettingsUnread
+            )
+        {
+            return Ok(rejected(parts, body, AuthError::DatabaseFault));
         }
         if self.is_scrape(&parts) {
             return match checks::SCRAPE.iter().find_map(|check| check(&self, &parts)) {
@@ -441,9 +432,8 @@ impl Admit {
         let authenticated = self.auth.authenticate_parts(&parts, model).await;
         if verified
             && let Err(error) = &authenticated
-            && (!body_first
-                || matches!(error, AuthError::Unavailable(_) | AuthError::DatabaseFault))
-            && !matches!(error, AuthError::NeedsPython)
+            && (!body_first || matches!(error, AuthError::DatabaseFault))
+            && !matches!(error, AuthError::NeedsPython | AuthError::Unavailable(_))
         {
             return Ok(rejected(parts, body, error.clone()));
         }
