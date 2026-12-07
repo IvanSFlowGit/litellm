@@ -683,24 +683,55 @@ async fn an_admitted_virtual_key_is_looked_up_once() {
 }
 
 #[rstest]
-#[case::cold_key(false)]
-#[case::cached_key_with_unresolved_owner(true)]
+#[case::allowed_while_the_database_is_unavailable(
+    "  allow_requests_on_db_unavailable: true\n",
+    "rust",
+    1
+)]
+#[case::not_allowed("", "python; reason=credential", 0)]
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unresolved_caller_uses_the_companion_for_outage_handling(
-    #[case] cached_with_owner: bool,
+async fn a_key_first_presented_during_an_outage_is_served_in_rust_only_when_the_operator_allows_it(
+    #[case] settings: &str,
+    #[case] served_by: &str,
+    #[case] provider_calls: usize,
 ) {
+    let (python, mut forwarded) = python().await;
+    let provider = provider().await;
+    let store = AuthStore::new(keys::memory_cache(), keys::unreachable());
+    let gateway = holding_keys(python, &serving(&provider, settings), Some(store)).await;
+    let credential = format!("Bearer {}", ["sk", "unread"].join("-"));
+
+    let response = post_as(gateway, "/v1/messages", &credential).await;
+
+    assert_eq!(
+        (
+            response.status(),
+            response.headers()[SERVED_BY_HEADER].to_str().unwrap()
+        ),
+        (StatusCode::OK, served_by)
+    );
+    assert_eq!(
+        (
+            provider.received_requests().await.unwrap().len(),
+            forwarded.try_recv().is_ok()
+        ),
+        (provider_calls, provider_calls == 0)
+    );
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_key_whose_owner_is_unread_uses_the_companion_for_outage_handling() {
     let (python, mut forwarded) = python().await;
     let provider = provider().await;
     let token = ["sk", "unresolved"].join("-");
     let cache = keys::memory_cache();
-    if cached_with_owner {
-        let hash = litellm_gateway_auth_core::Token::new(token.clone()).hash();
-        let object = litellm_redis_store::auth_cache::AuthObject::Key(hash.as_str().to_owned());
-        let entry = litellm_python_compat::json::from_json(
-            serde_json::json!({"token": hash.as_str(), "user_id": "owner"}),
-        );
-        cache.set(None, &object, entry, None).await.unwrap();
-    }
+    let hash = litellm_gateway_auth_core::Token::new(token.clone()).hash();
+    let object = litellm_redis_store::auth_cache::AuthObject::Key(hash.as_str().to_owned());
+    let entry = litellm_python_compat::json::from_json(
+        serde_json::json!({"token": hash.as_str(), "user_id": "owner"}),
+    );
+    cache.set(None, &object, entry, None).await.unwrap();
     let store = AuthStore::new(cache, keys::unreachable());
     let gateway = holding_keys(
         python,

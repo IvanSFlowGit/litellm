@@ -1179,7 +1179,9 @@ mod tests {
         let budget = match authenticated {
             Ok(caller) => match &caller.credential {
                 Credential::Key { key, .. } => Some(key.budget().max),
-                Credential::MasterKey | Credential::Jwt { .. } => {
+                Credential::MasterKey
+                | Credential::DatabaseUnavailable
+                | Credential::Jwt { .. } => {
                     panic!("the key authenticated as something else")
                 }
             },
