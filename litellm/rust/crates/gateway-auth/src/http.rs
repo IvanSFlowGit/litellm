@@ -93,10 +93,8 @@ fn token(value: &str) -> Option<SecretValue> {
         .map(SecretValue::new)
 }
 
-/// A caller the server already authenticated for this request with the same [`Auth`] the route
-/// layer holds, which [`authenticate`] takes instead of reading the credential again. Only server
-/// code can put it on a request, since clients never set extensions.
-pub struct Preauthenticated<R: Rows>(pub Authenticated<R>);
+/// The authentication decision the server already made for this request. Only server code can set it.
+pub struct Preauthenticated<R: Rows>(pub Result<Authenticated<R>, Error>);
 
 impl<R: Rows> Clone for Preauthenticated<R> {
     fn clone(&self) -> Self {
@@ -113,7 +111,7 @@ pub async fn authenticate<R: Rows>(
 ) -> Result<Response, Error> {
     let (mut parts, body) = request.into_parts();
     let caller = match parts.extensions.remove::<Preauthenticated<R>>() {
-        Some(Preauthenticated(caller)) => caller,
+        Some(Preauthenticated(result)) => result?,
         None => auth.authenticate_parts(&parts, Model::Unread).await?,
     };
     parts.extensions.insert(caller);

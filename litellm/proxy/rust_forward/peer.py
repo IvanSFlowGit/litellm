@@ -7,6 +7,7 @@ from typing import (
 
 from typing_extensions import assert_never
 
+from litellm.proxy.db.exception_handler import REQUIRE_VERIFIED_CALLER, PrismaDBExceptionHandler
 from litellm.proxy.rust_forward.mode import RUST_HOP, Mode, RustForwardMode, Supervised
 
 if TYPE_CHECKING:
@@ -55,6 +56,18 @@ class RustPeerMiddleware:
     async def __call__(self, scope: "Scope", receive: "ASGIReceiveCallable", send: "ASGISendCallable") -> None:
         if scope["type"] != "lifespan":
             _restore_peer(scope)
+        if (
+            scope["type"] == "http"
+            and scope["method"] == "POST"
+            and scope["path"].rstrip("/") in ("/v1/messages", f"{scope.get('root_path', '').rstrip('/')}/v1/messages")
+            and PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
+        ):
+            token: Final = REQUIRE_VERIFIED_CALLER.set(True)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                REQUIRE_VERIFIED_CALLER.reset(token)
+            return
         await self.app(scope, receive, send)
 
 

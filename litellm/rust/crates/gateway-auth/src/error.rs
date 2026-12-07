@@ -8,7 +8,7 @@ use litellm_gateway_auth_core::{
     RbacDenial, TeamDenial, VerifyDenial,
 };
 
-#[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
+#[derive(Clone, Debug, thiserror::Error, strum::IntoStaticStr)]
 pub enum Error {
     #[error("missing or invalid bearer token")]
     #[strum(serialize = "invalid_token")]
@@ -29,6 +29,9 @@ pub enum Error {
     #[error("authentication service unavailable")]
     #[strum(serialize = "unavailable")]
     Unavailable(#[source] Source),
+    #[error("authentication database read failed")]
+    #[strum(serialize = "database_fault")]
+    DatabaseFault,
     #[error("gateway auth not configured")]
     #[strum(serialize = "unconfigured")]
     Unconfigured,
@@ -43,7 +46,9 @@ impl Error {
             Self::InvalidToken | Self::InvalidApiKey | Self::Expired => StatusCode::UNAUTHORIZED,
             Self::Forbidden | Self::NeedsPython => StatusCode::FORBIDDEN,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Unconfigured | Self::MissingIdentity => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::DatabaseFault | Self::Unconfigured | Self::MissingIdentity => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         }
     }
 
@@ -54,7 +59,10 @@ impl Error {
             | Self::Expired
             | Self::Forbidden
             | Self::NeedsPython => true,
-            Self::Unavailable(_) | Self::Unconfigured | Self::MissingIdentity => false,
+            Self::Unavailable(_)
+            | Self::DatabaseFault
+            | Self::Unconfigured
+            | Self::MissingIdentity => false,
         }
     }
 }
@@ -65,7 +73,10 @@ impl From<auth_core::Error> for Error {
     fn from(error: auth_core::Error) -> Self {
         match error {
             auth_core::Error::NeedsPython => Self::NeedsPython,
-            auth_core::Error::HostFailed => Self::Unavailable(Source::new(error)),
+            auth_core::Error::DatabaseFault => Self::DatabaseFault,
+            auth_core::Error::DatabaseUnavailable | auth_core::Error::HostFailed => {
+                Self::Unavailable(Source::new(error))
+            }
             auth_core::Error::Key(KeyDenial::Expired { .. }) => Self::Expired,
             auth_core::Error::Key(
                 KeyDenial::MasterKeyOnlyRoute { .. }

@@ -1,6 +1,7 @@
 import asyncio
 import re
 from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextvars import ContextVar
 from http import HTTPStatus
 from typing import Final, Protocol, TypeVar
 
@@ -21,6 +22,7 @@ from litellm.secret_managers.main import str_to_bool
 # Bounds the __cause__/__context__ walk in find_database_service_unavailable_error_in_chain.
 # Real exception chains are a few links deep; the cap also makes the walk cycle-safe.
 _MAX_EXCEPTION_CHAIN_DEPTH: Final = 20
+REQUIRE_VERIFIED_CALLER: Final = ContextVar("require_verified_caller", default=False)
 
 _DATABASE_CLIENT_MODULE_PREFIXES: Final = ("prisma.", "asyncpg.", "litellm.repositories.")
 _TRANSPORT_ERROR_TYPES_SHARED_WITH_OTHER_HOSTS: Final = (OSError, asyncio.TimeoutError, *DB_CONNECTION_ERROR_TYPES)
@@ -177,6 +179,28 @@ class PrismaDBExceptionHandler:
         if str_to_bool(_allow_requests_on_db_unavailable) is True:
             return True
         return False
+
+    @staticmethod
+    def allow_unverified_fallback() -> bool:
+        return not REQUIRE_VERIFIED_CALLER.get() and PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
+
+    @staticmethod
+    def auth_read_failure(error: Exception) -> ProxyException:
+        fault: Final = next((link for link in exception_chain(error) if isinstance(link, RustDatabaseFailure)), None)
+        outage: Final = PrismaDBExceptionHandler.find_database_service_unavailable_error_in_chain(error)
+        transient: Final = (
+            fault.unavailable
+            if fault is not None
+            else (outage is not None and not PrismaDBExceptionHandler.is_permanent_database_fault(outage))
+        )
+        if transient:
+            return PrismaDBExceptionHandler.service_unavailable_proxy_exception(error)
+        return ProxyException(
+            message="The authentication database could not verify the request.",
+            type=ProxyErrorTypes.internal_server_error,
+            param=None,
+            code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
+        )
 
     @staticmethod
     def is_database_connection_error(e: Exception) -> bool:

@@ -222,7 +222,7 @@ class UserAPIKeyAuthExceptionHandler:
         )
 
         if (
-            PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
+            PrismaDBExceptionHandler.allow_unverified_fallback()
             and PrismaDBExceptionHandler.is_database_connection_error(e)
         ):
             # log this as a DB failure on prometheus

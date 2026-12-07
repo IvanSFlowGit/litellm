@@ -824,7 +824,7 @@ def _normalized_metadata_object(field: str, value: object) -> Mapping[str, objec
 def _serves_through_db_outage() -> bool:
     from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
-    return PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
+    return PrismaDBExceptionHandler.allow_unverified_fallback()
 
 
 def _tag_budgets_unavailable(message: str) -> ProxyException:

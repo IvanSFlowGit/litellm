@@ -681,3 +681,65 @@ async fn an_admitted_virtual_key_is_looked_up_once() {
     assert_eq!(held.key_reads(), 1);
     assert!(received.try_recv().is_err());
 }
+
+#[rstest]
+#[case::cold_key(false)]
+#[case::cached_key_with_unresolved_owner(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unresolved_caller_stops_before_either_upstream(#[case] cached_with_owner: bool) {
+    let (python, mut forwarded) = python().await;
+    let provider = provider().await;
+    let token = ["sk", "unresolved"].join("-");
+    let cache = keys::memory_cache();
+    if cached_with_owner {
+        let hash = litellm_gateway_auth_core::Token::new(token.clone()).hash();
+        let object = litellm_redis_store::auth_cache::AuthObject::Key(hash.as_str().to_owned());
+        let entry = litellm_python_compat::json::from_json(
+            serde_json::json!({"token": hash.as_str(), "user_id": "owner"}),
+        );
+        cache.set(None, &object, entry, None).await.unwrap();
+    }
+    let store = AuthStore::new(cache, keys::unreachable());
+    let gateway = holding_keys(
+        python,
+        &serving(&provider, "  allow_requests_on_db_unavailable: true\n"),
+        Some(store),
+    )
+    .await;
+    let credential = format!("Bearer {token}");
+    let response = post_as(gateway, "/v1/messages", &credential).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[SERVED_BY_HEADER], "rust");
+    assert!(provider.received_requests().await.unwrap().is_empty());
+    assert!(forwarded.try_recv().is_err());
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_verified_cached_key_reaches_the_provider_during_an_outage() {
+    let (python, mut forwarded) = python().await;
+    let provider = provider().await;
+    let token = ["sk", "cached"].join("-");
+    let hash = litellm_gateway_auth_core::Token::new(token.clone()).hash();
+    let cache = keys::memory_cache();
+    let object = litellm_redis_store::auth_cache::AuthObject::Key(hash.as_str().to_owned());
+    let entry = litellm_python_compat::json::from_json(
+        serde_json::json!({"token": hash.as_str(), "models": ["claude"]}),
+    );
+    cache.set(None, &object, entry, None).await.unwrap();
+    let gateway = holding_keys(
+        python,
+        &serving(&provider, "  allow_requests_on_db_unavailable: true\n"),
+        Some(AuthStore::new(cache, keys::unreachable())),
+    )
+    .await;
+    let credential = format!("Bearer {token}");
+    let allowed = post_as(gateway, "/v1/messages", &credential).await;
+    let unresolved = post(gateway, "/v1/messages", &credential,
+        r#"{"model":"claude","max_tokens":8,"metadata":{"user_id":"uncached"},"messages":[{"role":"user","content":"hi"}]}"#).await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(allowed.headers()[SERVED_BY_HEADER], "rust");
+    assert_eq!(unresolved.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(provider.received_requests().await.unwrap().len(), 1);
+    assert!(forwarded.try_recv().is_err());
+}

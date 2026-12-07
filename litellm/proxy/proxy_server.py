@@ -3647,7 +3647,9 @@ SPEND_DB_FLOOR_CACHE_TTL_SECONDS: Final = 5
 
 
 def _fail_closed_budget_enforcement() -> bool:
-    return general_settings.get("fail_closed_budget_enforcement") is True
+    from litellm.proxy.db.exception_handler import REQUIRE_VERIFIED_CALLER
+
+    return REQUIRE_VERIFIED_CALLER.get() or general_settings.get("fail_closed_budget_enforcement") is True
 
 
 def fail_closed_budget_enforcement_enabled() -> bool:

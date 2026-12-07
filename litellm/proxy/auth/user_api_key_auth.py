@@ -196,7 +196,7 @@ from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy 
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.db.exception_handler import REQUIRE_VERIFIED_CALLER, PrismaDBExceptionHandler
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     pre_call_served_model,
@@ -2583,6 +2583,8 @@ async def _safe_fetch(label: str, awaitable: Awaitable[_FetchedT]) -> _FetchedT 
         )
         raise
     except Exception as e:
+        if REQUIRE_VERIFIED_CALLER.get():
+            raise PrismaDBExceptionHandler.auth_read_failure(e) from e
         verbose_proxy_logger.debug(
             "centralized auth: %s fetch swallowed (%s: %s)",
             label,
@@ -2645,7 +2647,7 @@ def _token_can_vouch_for_team(valid_token: UserAPIKeyAuth, lookup_error: BaseExc
         return False
     if valid_token.team_models:
         return True
-    return PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
+    return PrismaDBExceptionHandler.allow_unverified_fallback()
 
 
 async def _inherit_org_identity(
@@ -2993,6 +2995,10 @@ async def run_centralized_common_checks(
         end_user_result,
         global_spend_result,
     ):
+        if REQUIRE_VERIFIED_CALLER.get() and isinstance(r, HTTPException):
+            if PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(r):
+                raise PrismaDBExceptionHandler.auth_read_failure(r) from r
+            raise r
         if isinstance(r, (ProxyException, litellm.BudgetExceededError)):
             raise r
 
@@ -3396,7 +3402,8 @@ async def _reserve_budget_after_common_checks(
             end_user_object=end_user_object,
             apply_user_budget_to_team_keys=general_settings.get("apply_user_budget_to_team_keys") is True,
             fail_closed_budget_enforcement=(
-                general_settings.get("fail_closed_budget_enforcement") is True
+                REQUIRE_VERIFIED_CALLER.get()
+                or general_settings.get("fail_closed_budget_enforcement") is True
                 or user_api_key_auth_obj.billing_agent_policy is not None
                 or bool(user_api_key_auth_obj.budget_scope_counters)
             ),

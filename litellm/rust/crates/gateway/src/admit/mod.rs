@@ -18,7 +18,7 @@ use std::sync::Arc;
 use axum::{body::Body, extract::Request, http::request::Parts};
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
-use litellm_gateway_auth::{Auth, Authenticated, Preauthenticated};
+use litellm_gateway_auth::{Auth, Authenticated, Error as AuthError, Preauthenticated};
 use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, authz::ModelList};
 use litellm_gateway_inference::{JsonObject, MAX_BODY_BYTES, routing};
 use litellm_router_core::{Router, registry::DeploymentFilter};
@@ -116,6 +116,18 @@ enum EndUsers {
     Unread,
 }
 
+enum EndUserError {
+    Forward(Reason),
+    Reject(AuthError),
+}
+
+fn rejected(mut parts: Parts, body: Body, error: AuthError) -> Request {
+    parts
+        .extensions
+        .insert(Preauthenticated::<RustRows>(Err(error)));
+    Request::from_parts(parts, body)
+}
+
 fn refuse(request: Parts, body: Body, reason: Reason) -> (Box<Request>, Reason) {
     tracing::debug!(why = %reason.why, over = %reason.over, "admit refused a request over this");
     (Box::new(Request::from_parts(request, body)), reason)
@@ -195,6 +207,14 @@ impl Admit {
             companion,
             ..Self::with_defaults(config, state.inference.router.clone(), deployed)
         }
+    }
+
+    fn verified_reads(&self) -> bool {
+        self.companion == Companion::Python
+            && self
+                .config
+                .general_settings
+                .allow_requests_on_db_unavailable
     }
 
     pub const fn companion(&self) -> Companion {
@@ -297,28 +317,41 @@ impl Admit {
             })
     }
 
-    /// The caller with the end user its body names. The request goes to Python when that end
-    /// user's row holds what the Rust app does not apply, when the row could not be read, or when
-    /// the proxy reads a database the gateway cannot sign in to. One whose record holds a column
-    /// nothing Rust reads yet goes over that column, and any other over `end_user`.
     async fn with_end_user(
         &self,
         caller: Authenticated<RustRows>,
         fields: &Fields,
-    ) -> Result<Authenticated<RustRows>, Reason> {
+    ) -> Result<Authenticated<RustRows>, EndUserError> {
         let Some(end_user_id) = checks::end_user_id(fields) else {
             return Ok(caller);
         };
         let store = match &self.end_users {
             EndUsers::Store(store) => Some(store.as_ref()),
             EndUsers::NoDatabase => None,
-            EndUsers::Unread => return Err(Reason::new(Refused::Body, "end_user")),
+            EndUsers::Unread => {
+                return Err(EndUserError::Forward(Reason::new(
+                    Refused::Body,
+                    "end_user",
+                )));
+            }
         };
-        let Ok(end_user) = Box::pin(host::auth::find_end_user(store, end_user_id)).await else {
-            return Err(Reason::new(Refused::Body, "end_user"));
+        let end_user = match Box::pin(host::auth::find_end_user(store, end_user_id)).await {
+            Ok(row) => row,
+            Err(error)
+                if self.verified_reads()
+                    && error != litellm_gateway_auth_core::Error::NeedsPython =>
+            {
+                return Err(EndUserError::Reject(error.into()));
+            }
+            Err(_) => {
+                return Err(EndUserError::Forward(Reason::new(
+                    Refused::Body,
+                    "end_user",
+                )));
+            }
         };
         if let Some(column) = host::auth::unserved_end_user(&end_user) {
-            return Err(Reason::new(Refused::Body, column));
+            return Err(EndUserError::Forward(Reason::new(Refused::Body, column)));
         }
         Ok(Authenticated::from(Caller {
             end_user: Some(end_user),
@@ -362,6 +395,21 @@ impl Admit {
         request: Request,
     ) -> Result<Request, (Box<Request>, Reason)> {
         let (mut parts, body) = request.into_parts();
+        let verified = self.verified_reads() && checks::is_messages(&parts);
+        if verified {
+            let failure = match self.stored {
+                StoredConfig::Unavailable => {
+                    Some(litellm_gateway_auth_core::Error::DatabaseUnavailable)
+                }
+                StoredConfig::Unread | StoredConfig::UiSettingsUnread => {
+                    Some(litellm_gateway_auth_core::Error::DatabaseFault)
+                }
+                StoredConfig::Unused | StoredConfig::Loaded(_) => None,
+            };
+            if let Some(failure) = failure {
+                return Ok(rejected(parts, body, failure.into()));
+            }
+        }
         if self.is_scrape(&parts) {
             return match checks::SCRAPE.iter().find_map(|check| check(&self, &parts)) {
                 Some(reason) => Err(refuse(parts, body, reason)),
@@ -391,6 +439,14 @@ impl Admit {
         };
         let model = read_first.as_ref().map_or(Model::Unread, model_from_body);
         let authenticated = self.auth.authenticate_parts(&parts, model).await;
+        if verified
+            && let Err(error) = &authenticated
+            && (!body_first
+                || matches!(error, AuthError::Unavailable(_) | AuthError::DatabaseFault))
+            && !matches!(error, AuthError::NeedsPython)
+        {
+            return Ok(rejected(parts, body, error.clone()));
+        }
         if let Some(reason) = checks::CALLER
             .iter()
             .find_map(|check| check(&self, &parts, &authenticated))
@@ -428,9 +484,15 @@ impl Admit {
         if let Some(reason) = checks::model(&self, &fields, team_id) {
             return Err(refuse(parts, body, reason));
         }
+        if let Some(reason) = caller.and_then(|caller| self.model_access(caller, &fields)) {
+            return if verified {
+                Ok(rejected(parts, body, AuthError::Forbidden))
+            } else {
+                Err(refuse(parts, body, reason))
+            };
+        }
         let over_its_caller = caller.and_then(|caller| {
-            self.model_access(caller, &fields)
-                .or_else(|| self.access_group_budget(caller))
+            self.access_group_budget(caller)
                 .or_else(|| self.unpriced_reason(caller, &fields))
                 .or_else(|| token_estimate(caller, parts.uri.path(), &mut fields))
         });
@@ -440,7 +502,8 @@ impl Admit {
         let authenticated = match authenticated {
             Ok(caller) => match self.with_end_user(caller, &fields).await {
                 Ok(caller) => Some(caller),
-                Err(reason) => return Err(refuse(parts, body, reason)),
+                Err(EndUserError::Reject(error)) => return Ok(rejected(parts, body, error)),
+                Err(EndUserError::Forward(reason)) => return Err(refuse(parts, body, reason)),
             },
             Err(_) => None,
         };
@@ -453,7 +516,7 @@ impl Admit {
             return Err(refuse(parts, body, reason));
         }
         if let Some(caller) = authenticated {
-            parts.extensions.insert(Preauthenticated(caller));
+            parts.extensions.insert(Preauthenticated(Ok(caller)));
         }
         parts.extensions.insert(JsonObject(fields));
         Ok(Request::from_parts(parts, body))
@@ -782,7 +845,7 @@ mod tests {
         let caller = admitted.extensions().get::<Preauthenticated<RustRows>>();
         assert_eq!(
             caller.map(|caller| {
-                let end_user = caller.0.end_user.as_ref();
+                let end_user = caller.0.as_ref().ok()?.end_user.as_ref();
                 end_user.and_then(|end_user| end_user.end_user_id.as_deref())
             }),
             Some(end_user_id)
