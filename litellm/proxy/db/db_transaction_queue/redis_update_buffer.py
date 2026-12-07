@@ -6,6 +6,7 @@ This is to prevent deadlocks and improve reliability
 
 import asyncio
 import json
+from collections import deque
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from functools import partial, reduce
@@ -64,6 +65,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     to_wire_payload,
 )
 from litellm.proxy.db.spend_log_batching import SpendLogRow
+from litellm.rust_bridge._rust import LegacySpendBatch, TransactionBuffer
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.caching import (
     RedisPipelineLpopOperation,
@@ -186,6 +188,32 @@ class RedisUpdateBuffer:
         redis_cache: RedisCache | None = None,
     ):
         self.redis_cache = redis_cache
+        self.producer: TransactionBuffer | None = None
+        self._pending_legacy: Final[deque[LegacySpendBatch]] = deque()
+        self._legacy_flush_lock: Final = asyncio.Lock()
+
+    async def _publish_legacy(
+        self,
+        producer: TransactionBuffer,
+        entries: tuple[tuple[str, str], ...] = (),
+    ) -> Sequence[int]:
+        submitted: Final = LegacySpendBatch(entries) if entries else None
+        if submitted is not None:
+            self._pending_legacy.append(submitted)
+        async with self._legacy_flush_lock:
+            try:
+                while self._pending_legacy and self._pending_legacy[0] is not submitted:
+                    await self._publish_first_legacy_batch(producer)
+                if self._pending_legacy:
+                    return await self._publish_first_legacy_batch(producer)
+            except Exception as error:
+                verbose_proxy_logger.warning("Legacy spend batch retained for Redis retry: %s", error)
+        return ()
+
+    async def _publish_first_legacy_batch(self, producer: TransactionBuffer) -> Sequence[int]:
+        lengths: Final = await producer.publish_legacy(self._pending_legacy[0])
+        self._pending_legacy.popleft()
+        return lengths
 
     @staticmethod
     def should_commit_spend_updates_to_redis() -> bool:
@@ -231,10 +259,14 @@ class RedisUpdateBuffer:
         if self.redis_cache is None:
             return
         try:
-            current_redis_buffer_size: Final = await self.redis_cache.async_rpush(
-                key=redis_key,
-                values=list_of_transactions,
+            lengths: Final = (
+                await self._publish_legacy(self.producer, ((redis_key, list_of_transactions[0]),))
+                if self.producer is not None
+                else [await self.redis_cache.async_rpush(key=redis_key, values=list_of_transactions)]
             )
+            if not lengths:
+                return
+            current_redis_buffer_size: Final = lengths[0]
         except Exception as e:
             verbose_proxy_logger.error(
                 "Spend tracking - failed to push spend updates to Redis (redis_key=%s). "
@@ -314,6 +346,11 @@ class RedisUpdateBuffer:
             verbose_proxy_logger.debug("redis_cache is None, skipping store_in_memory_spend_updates_in_redis")
             return
 
+        if self.producer is not None and self._pending_legacy:
+            await self._publish_legacy(self.producer)
+            if self._pending_legacy:
+                return
+
         # Get all transactions
         db_spend_update_transactions: Final = (
             await spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
@@ -389,25 +426,17 @@ class RedisUpdateBuffer:
             ),
         ]
 
-        rpush_list: Final[list[RedisPipelineRpushOperation]] = []
-        service_types: Final[list[ServiceTypes]] = []
-        for transactions, redis_key, service_type in _queue_configs:
-            if transactions is None or len(transactions) == 0:
-                continue
-            rpush_list.append(
-                RedisPipelineRpushOperation(
-                    key=redis_key,
-                    values=[safe_dumps(transactions)],
-                )
-            )
-            service_types.append(service_type)
-
-        if len(rpush_list) == 0:
+        active: Final = tuple((key, safe_dumps(data), service) for data, key, service in _queue_configs if data)
+        if not active:
             return
-
+        entries: Final = tuple((key, encoded) for key, encoded, _ in active)
         try:
-            result_lengths: Final = await self.redis_cache.async_rpush_pipeline(
-                rpush_list=rpush_list,
+            result_lengths: Final = (
+                await self._publish_legacy(self.producer, entries)
+                if self.producer is not None
+                else await self.redis_cache.async_rpush_pipeline(
+                    rpush_list=tuple(RedisPipelineRpushOperation(key=key, values=[encoded]) for key, encoded in entries)
+                )
             )
         except Exception as e:
             # The in-memory queues were already drained above. If we let the
@@ -417,7 +446,7 @@ class RedisUpdateBuffer:
                 "Spend tracking - failed to push aggregated spend updates to Redis. "
                 "Restoring %d transaction sets to in-memory queues for retry on next tick. "
                 "Error: %s",
-                len(rpush_list),
+                len(entries),
                 str(e),
             )
             await self._restore_spend_updates_to_in_memory_queues(
@@ -440,13 +469,8 @@ class RedisUpdateBuffer:
             )
             return
 
-        # Emit gauge events for each queue
-        for i, queue_size in enumerate(result_lengths):
-            if i < len(service_types):
-                await self._emit_new_item_added_to_redis_buffer_event(
-                    queue_size=queue_size,
-                    service=service_types[i],
-                )
+        for (_, _, service), size in zip(active, result_lengths):
+            await self._emit_new_item_added_to_redis_buffer_event(queue_size=size, service=service)
 
     @staticmethod
     async def _restore_spend_updates_to_in_memory_queues(
@@ -622,21 +646,19 @@ class RedisUpdateBuffer:
             ),
         )
 
-        rpush_list: Final = tuple(
-            RedisPipelineRpushOperation(key=redis_key, values=(safe_dumps(transactions),))
-            for transactions, redis_key in restore_configs
-            if transactions
-        )
-        if len(rpush_list) == 0:
+        entries: Final = tuple((key, safe_dumps(transactions)) for transactions, key in restore_configs if transactions)
+        if not entries:
+            return
+        if self.producer is not None:
+            await self._publish_legacy(self.producer, entries)
             return
         from redis.exceptions import RedisError
 
         try:
-            await self.redis_cache.async_rpush_pipeline(rpush_list=rpush_list)
-            verbose_proxy_logger.info(
-                "Spend tracking - restored %d uncommitted transaction set(s) to Redis for retry on next tick.",
-                len(rpush_list),
+            await self.redis_cache.async_rpush_pipeline(
+                rpush_list=tuple(RedisPipelineRpushOperation(key=key, values=(encoded,)) for key, encoded in entries)
             )
+            verbose_proxy_logger.info("Restored %d uncommitted transaction sets to Redis", len(entries))
         except RedisError as e:
             verbose_proxy_logger.error(
                 "Spend tracking - failed to restore uncommitted transactions to Redis. "
@@ -706,10 +728,16 @@ class RedisUpdateBuffer:
         if self.redis_cache is None or len(rows) == 0 or not self.should_commit_spend_updates_to_redis():
             return False
         try:
-            buffer_size: Final = await self.redis_cache.async_rpush_and_trim(
-                key=REDIS_SPEND_LOGS_BUFFER_KEY,
-                values=tuple(_encode_spend_log_row(row) for row in rows),
-                max_len=max_rows,
+            encoded: Final = tuple(_encode_spend_log_row(row) for row in rows)
+            producer: Final = self.producer
+            buffer_size: Final = (
+                await producer.park(encoded, max_rows)
+                if producer is not None
+                else await self.redis_cache.async_rpush_and_trim(
+                    key=REDIS_SPEND_LOGS_BUFFER_KEY,
+                    values=encoded,
+                    max_len=max_rows,
+                )
             )
             overflow: Final = buffer_size - max_rows
             if overflow > 0:
@@ -891,7 +919,7 @@ class RedisUpdateBuffer:
             ),
         ]
 
-        raw_results: Final = await self.redis_cache.async_lpop_pipeline(lpop_list=lpop_list)
+        raw_results: Final = await self.redis_cache.async_lpop_pipeline(lpop_list=lpop_list, preserve_popped=True)
 
         # Pad with None if pipeline returned fewer results than expected
         while len(raw_results) < 8:

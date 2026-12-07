@@ -234,6 +234,25 @@ async def test_handle_lpop_count_for_older_redis_versions(monkeypatch):
     assert mock_pipeline.execute.call_count == 2
 
 
+@pytest.mark.parametrize("version", ["6", "7"])
+@pytest.mark.asyncio
+async def test_a_failed_spend_list_does_not_discard_rows_popped_from_its_neighbors(version: str) -> None:
+    client: Final = FakeRedis(server=FakeServer())
+    cache: Final = RedisCache.__new__(RedisCache)
+    cache.namespace = None
+    cache.redis_version = version
+    await client.rpush("balances", "charge")
+    await client.set("broken", "wrong type")
+    await client.rpush("daily", "request")
+    async with client.pipeline(transaction=False) as pipe:
+        result: Final = await cache._pipeline_lpop_helper(
+            pipe, [{"key": key, "count": 2} for key in ("balances", "broken", "daily")], preserve_popped=True
+        )
+    assert result == [["charge"], None, ["request"]]
+    assert await client.llen("balances") == await client.llen("daily") == 0
+    await client.aclose()
+
+
 @pytest.mark.asyncio
 async def test_async_rpush_pipeline_empty_list_returns_empty(monkeypatch, redis_no_ping):
     """Empty rpush_list should return empty list without touching Redis"""

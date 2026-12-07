@@ -35,6 +35,7 @@ from litellm.constants import (
 )
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
+from litellm.rust_bridge._rust import TransactionBuffer
 from litellm.types.proxy.request_errors import RequestErrorKey, RequestErrorSnapshot
 
 if TYPE_CHECKING:
@@ -232,8 +233,11 @@ async def commit_request_errors_to_db(
 class RequestErrorRedisBuffer:
     """Folds every worker's snapshot through one Redis list so a single pod per interval writes the table."""
 
-    def __init__(self, *, redis_cache: RedisCache, pod_lock_manager: PodLockManager) -> None:
+    def __init__(
+        self, *, redis_cache: RedisCache, pod_lock_manager: PodLockManager, producer: TransactionBuffer | None = None
+    ) -> None:
         self._redis_cache: Final = redis_cache
+        self._producer: Final = producer
         self._pod_lock_manager: Final = pod_lock_manager
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)
@@ -244,6 +248,9 @@ class RequestErrorRedisBuffer:
             (key.date, key.api_key, key.team_id, key.user_id, key.model_group, key.status_code, count)
             for key, count in snapshot.items()
         )
+        if self._producer is not None:
+            await self._producer.request_errors(rows)
+            return
         await self._rpush((json.dumps(rows),))
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)

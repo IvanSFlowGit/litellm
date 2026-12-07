@@ -152,6 +152,8 @@ mod _rust {
     #[pymodule_export]
     use crate::redis::store::spend_counters::{PySpendCounters, PySpendRead};
     #[pymodule_export]
+    use crate::redis::store::transaction_buffer::{PyLegacySpendBatch, PyTransactionBuffer};
+    #[pymodule_export]
     use crate::redis::store::{
         RedisStoreError, RustPending, router_cooldowns::RustRouterCooldowns,
     };

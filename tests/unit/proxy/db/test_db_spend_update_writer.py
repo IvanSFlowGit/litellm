@@ -3013,7 +3013,9 @@ class _InMemoryRedis:
             self.lists.setdefault(op["key"], []).extend(op["values"])
         return [len(self.lists[op["key"]]) for op in rpush_list]
 
-    async def async_lpop_pipeline(self, lpop_list: list[RedisPipelineLpopOperation]) -> list[list[object] | None]:
+    async def async_lpop_pipeline(
+        self, lpop_list: list[RedisPipelineLpopOperation], *, preserve_popped: bool = False
+    ) -> list[list[object] | None]:
         return [self.lists.pop(op["key"], None) for op in lpop_list]
 
 

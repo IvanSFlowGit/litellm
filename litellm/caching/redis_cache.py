@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from redis.asyncio.cluster import ClusterPipeline
 
     from litellm._service_logger import ServiceLogging
-    from litellm.rust_bridge._rust import RedisBreaker, RustAdmission
+    from litellm.rust_bridge._rust import RedisBreaker, RustAdmission, TransactionBuffer
 
     pipeline = Pipeline[bytes | str]
     cluster_pipeline = ClusterPipeline[bytes | str]
@@ -597,10 +597,28 @@ def _redis_circuit_breaker_guard_sync(method: Callable[..., _RedisCallResult]) -
     )
 
 
+def _popped_replies(replies: Sequence[_RedisCallResult]) -> Sequence[_RedisCallResult | None]:
+    error: Final = next((reply for reply in replies if isinstance(reply, Exception)), None)
+    if error is None:
+        return replies
+    if not any(reply is not None and reply != [] for reply in replies if not isinstance(reply, Exception)):
+        raise error
+    verbose_logger.error("Redis spend drain retained the successful pops after a list command failed: %s", error)
+    return [None if isinstance(reply, Exception) else reply for reply in replies]
+
+
 class RedisCache(BaseCache):
     # if users don't provider one, use the default litellm cache
 
     store_settings: RedisStoreSettings | None = None
+
+    @functools.cached_property
+    def transaction_buffer(self) -> "TransactionBuffer | None":
+        from litellm.redis.stores.connection import connect
+        from litellm.rust_bridge._rust import TransactionBuffer
+
+        client: Final = connect(self).client
+        return TransactionBuffer(client) if client is not None else None
 
     def __init__(
         self,
@@ -2441,6 +2459,7 @@ class RedisCache(BaseCache):
         self,
         pipe: pipeline,
         lpop_list: list[RedisPipelineLpopOperation],
+        preserve_popped: bool = False,
     ) -> list[list[str] | None]:
         """Helper function for pipeline lpop operations.
 
@@ -2453,7 +2472,11 @@ class RedisCache(BaseCache):
             for lpop_op in lpop_list:
                 key = self.check_and_fix_namespace(key=lpop_op["key"])
                 pipe.lpop(key, lpop_op["count"])
-            raw_results = await pipe.execute()
+            raw_results = _popped_replies(
+                cast(  # cast-ok: redis-py types a pipeline's replies as Any
+                    "list[list[bytes | str] | Exception | None]", await pipe.execute(raise_on_error=not preserve_popped)
+                )
+            )
         else:
             # For Redis < 7, LPOP doesn't support count param.
             # Issue `count` individual LPOP commands per key, all in one pipeline.
@@ -2464,7 +2487,11 @@ class RedisCache(BaseCache):
                 counts.append(count)
                 for _ in range(count):
                     pipe.lpop(key)
-            flat_results: Final = await pipe.execute()
+            flat_results: Final = _popped_replies(
+                cast(  # cast-ok: redis-py types a pipeline's replies as Any
+                    "list[bytes | str | Exception | None]", await pipe.execute(raise_on_error=not preserve_popped)
+                )
+            )
 
             # Re-group the flat results back into per-key lists
             raw_results = []
@@ -2473,11 +2500,6 @@ class RedisCache(BaseCache):
                 key_results = [r for r in flat_results[offset : offset + count] if r is not None]
                 raw_results.append(key_results if key_results else None)
                 offset += count
-
-        # Raise on per-command errors (matches _pipeline_rpush_helper behavior)
-        for r in raw_results:
-            if isinstance(r, Exception):
-                raise r
 
         # Decode bytes -> str for each result set
         decoded_results: Final[list[list[str] | None]] = []
@@ -2491,7 +2513,7 @@ class RedisCache(BaseCache):
                         or None
                     )
                 except Exception:
-                    decoded_results.append(r)
+                    decoded_results.append(r)  # pyright: ignore[reportArgumentType]  # replies that are not UTF-8 pass through as bytes
             else:
                 decoded_results.append(None)
         return decoded_results
@@ -2500,6 +2522,8 @@ class RedisCache(BaseCache):
     async def async_lpop_pipeline(
         self,
         lpop_list: list[RedisPipelineLpopOperation],
+        *,
+        preserve_popped: bool = False,
     ) -> list[list[str] | None]:
         """
         Use Redis Pipelines for bulk LPOP operations
@@ -2520,7 +2544,7 @@ class RedisCache(BaseCache):
 
         try:
             async with _redis_client.pipeline(transaction=False) as pipe:
-                results: Final = await self._pipeline_lpop_helper(pipe, lpop_list)
+                results: Final = await self._pipeline_lpop_helper(pipe, lpop_list, preserve_popped)
 
             ## LOGGING ##
             end_time = time.time()
