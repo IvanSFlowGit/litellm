@@ -1,0 +1,29 @@
+name: Breaking change advisory
+
+# Advisory only: warns when a PR titled with `!` (the Conventional Commits breaking marker) has no
+# "Breaking change:" line or no "Compatibility plan:" line. It always succeeds, so it is not a merge gate.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  breaking-change-advisory:
+    name: breaking-change-advisory
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/ci
+      - name: Warn when a breaking-change PR has no compatibility plan
+        run: python3 .github/scripts/ci/check_breaking_change_plan.py
