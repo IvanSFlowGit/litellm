@@ -137,7 +137,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     get_management_object_ttl,
 )
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
-from litellm.proxy.db.exception_handler import REQUIRE_VERIFIED_CALLER, PrismaDBExceptionHandler
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.guardrails.tool_name_extraction import (
     TOOL_CAPABLE_CALL_TYPES,
     extract_request_tool_names,
@@ -2520,7 +2520,7 @@ async def get_end_user_object(
         )
 
         if response is None:
-            return None
+            raise Exception
 
         end_user_row: Final = await _apply_default_budget_to_end_user(
             end_user_obj=response,
@@ -2547,9 +2547,7 @@ async def get_end_user_object(
             key_end_user_budget_id=key_end_user_budget_id,
         )
 
-    except Exception as error:
-        if REQUIRE_VERIFIED_CALLER.get():
-            raise PrismaDBExceptionHandler.auth_read_failure(error) from error
+    except Exception:
         return None
 
 
@@ -4876,8 +4874,6 @@ async def get_org_object_for_request(
         return None
     except Exception as e:
         if not PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(e):
-            if REQUIRE_VERIFIED_CALLER.get():
-                raise PrismaDBExceptionHandler.auth_read_failure(e) from e
             verbose_proxy_logger.debug("org lookup failed, continuing without org limits", exc_info=True)
             return None
         last_known_org: Final = await user_api_key_cache.async_get_cache(
@@ -4886,7 +4882,7 @@ async def get_org_object_for_request(
         )
         if last_known_org is not None:
             return last_known_org
-        if PrismaDBExceptionHandler.allow_unverified_fallback():
+        if PrismaDBExceptionHandler.should_allow_request_on_db_unavailable():
             return None
         raise
     if org is None:

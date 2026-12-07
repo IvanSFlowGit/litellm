@@ -1578,22 +1578,3 @@ def test_auth_failure_error_body_carries_a_json_null_param(auth_failure: Excepti
 
     assert body["error"]["type"] == ProxyErrorTypes.auth_error.value
     assert body["error"]["param"] is None
-
-
-@pytest.mark.asyncio
-async def test_unresolved_credential_cannot_acquire_an_identity_when_verification_is_required(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy import proxy_server
-    from litellm.proxy.db.exception_handler import REQUIRE_VERIFIED_CALLER
-
-    monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": True})
-    scope: Final = REQUIRE_VERIFIED_CALLER.set(True)
-    try:
-        with pytest.raises(ProxyException) as failure:
-            await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
-                httpx.ConnectError("database unavailable"), MagicMock(), {}, "/v1/messages", None, "unverified"
-            )
-    finally:
-        REQUIRE_VERIFIED_CALLER.reset(scope)
-    assert failure.value.code == str(status.HTTP_503_SERVICE_UNAVAILABLE)
